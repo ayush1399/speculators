@@ -552,6 +552,97 @@ class DFlashArgs(_Group):
     )
 
 
+class DStillArgs(_Group):
+    """DStill trajectory consistency distillation for DFlash (arXiv:2610.27379).
+
+    Stage ``teacher`` trains a partial-mask drafter from scratch; stage
+    ``student`` initializes from that teacher and distils its K-pass greedy
+    refinement into one-pass drafting. The student is a plain ``dflash``
+    checkpoint.
+    """
+
+    dstill_stage: Literal["none", "teacher", "student"] = Field(
+        default="none",
+        description="DStill stage: 'teacher' (Stage I, partial-mask training) or "
+        "'student' (Stage II, trajectory distillation from --dstill-teacher-path). "
+        "Requires --speculator-type dflash and offline hidden states. DStill uses "
+        "its own training objectives: --loss-fn only sets the validation loss.",
+    )
+    dstill_teacher_path: str = Field(
+        default="",
+        description="Stage-I teacher checkpoint for --dstill-stage student. The "
+        "student initializes from it unless --from-pretrained is given.",
+    )
+    dstill_refine_steps: int = Field(
+        default=8,
+        ge=1,
+        description="Teacher refinement passes K: sets the Stage-I reveal levels and "
+        "the Stage-II rollout length.",
+    )
+    dstill_kd_alpha: float = Field(
+        default=0.2,
+        ge=0.0,
+        le=1.0,
+        description="Stage II: weight of the top-k KD term against endpoint CE.",
+    )
+    dstill_kd_topk: int = Field(
+        default=16,
+        ge=1,
+        description="Stage II: teacher tokens kept per position for KD; the rest "
+        "of the mass forms one tail bucket.",
+    )
+    dstill_p_root_start: float = Field(
+        default=0.5, ge=0.0, le=1.0, description="Stage II: initial root probability."
+    )
+    dstill_p_root_end: float = Field(
+        default=0.85, ge=0.0, le=1.0, description="Stage II: final root probability."
+    )
+    dstill_p_root_warmup: float = Field(
+        default=0.10,
+        ge=0.0,
+        lt=1.0,
+        description="Stage II: fraction of training held at the initial root "
+        "probability.",
+    )
+    dstill_p_root_cooldown: float = Field(
+        default=0.30,
+        ge=0.0,
+        lt=1.0,
+        description="Stage II: fraction of training held at the final root "
+        "probability.",
+    )
+    dstill_mask_count_alpha: float = Field(
+        default=0.0,
+        ge=0.0,
+        description="Stage I: mask-count block weighting exponent (0 disables).",
+    )
+    dstill_position_decay_gamma: float | None = Field(
+        default=None,
+        gt=0.0,
+        description="Stage I: optional exp(-(i-1)/gamma) position weights. Default: "
+        "uniform.",
+    )
+    dstill_quality_weight_first: float | None = Field(
+        default=None,
+        gt=0.0,
+        le=1.0,
+        description="Stage II: weight at the first teacher/reference disagreement "
+        "(reference-agreement weighting; default off).",
+    )
+    dstill_quality_weight_decay: float | None = Field(
+        default=None,
+        gt=0.0,
+        lt=1.0,
+        description="Stage II: per-position decay after the first disagreement; flat "
+        "when unset.",
+    )
+    dstill_fixed_anchors: bool = Field(
+        default=True,
+        description="Select anchors by a per-(sample, position) hash of --seed so "
+        "each sample keeps the same training blocks across epochs, as in the paper.",
+    )
+
+
 class DFlash2Args(_Group):
     """DFlash2-exclusive local-convolution and candidate-selector knobs."""
 
@@ -710,6 +801,7 @@ _GROUPS: dict[str, type[_Group]] = {
     "trainer": TrainerArgs,
     "logging": LoggingArgs,
     "dflash": DFlashArgs,
+    "dstill": DStillArgs,
     "dflash2": DFlash2Args,
     "dspark": DSparkArgs,
     "dspine": DSpineArgs,
@@ -837,6 +929,7 @@ class TrainConfig(BaseSettings):
     trainer: TrainerArgs = Field(default_factory=TrainerArgs)
     logging: LoggingArgs = Field(default_factory=LoggingArgs)
     dflash: DFlashArgs = Field(default_factory=DFlashArgs)
+    dstill: DStillArgs = Field(default_factory=DStillArgs)
     dflash2: DFlash2Args = Field(default_factory=DFlash2Args)
     dspark: DSparkArgs = Field(default_factory=DSparkArgs)
     dspine: DSpineArgs = Field(default_factory=DSpineArgs)
@@ -929,6 +1022,41 @@ class TrainConfig(BaseSettings):
             raise ValueError(
                 "--q-lora-rank / --kv-lora-rank require --draft-arch dense_mla "
                 "(or a dense deepseek_v3 --draft-config)."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _validate_dstill(self) -> "TrainConfig":
+        """DStill runs on DFlash with a fixed anchor and offline hidden states."""
+        stage = self.dstill.dstill_stage
+        if stage == "none":
+            return self
+        if self.speculator_type != "dflash":
+            raise ValueError(
+                f"--dstill-stage requires --speculator-type dflash, got "
+                f"{self.speculator_type}"
+            )
+        if self.dflash.sample_from_anchor:
+            raise ValueError("--dstill-stage requires sample_from_anchor=False")
+        if self.generation.on_missing == "generate":
+            raise ValueError(
+                "--dstill-stage requires offline hidden states (one cache shared by "
+                "both stages); pass --on-missing raise|warn|skip."
+            )
+        if self.dstill.dstill_p_root_warmup + self.dstill.dstill_p_root_cooldown >= 1:
+            raise ValueError(
+                "--dstill-p-root-warmup + --dstill-p-root-cooldown must be < 1"
+            )
+        if stage == "student":
+            if not self.dstill.dstill_teacher_path:
+                raise ValueError(
+                    "--dstill-stage student requires --dstill-teacher-path"
+                )
+            if not self.draft.from_pretrained:
+                self.draft.from_pretrained = self.dstill.dstill_teacher_path
+        elif self.dstill.dstill_teacher_path:
+            raise ValueError(
+                "--dstill-teacher-path only applies to --dstill-stage student"
             )
         return self
 

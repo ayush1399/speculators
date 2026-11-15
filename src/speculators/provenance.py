@@ -130,3 +130,48 @@ def run_git(args: list[str], cwd: str | Path, *, timeout: int = 5) -> str:
 def package_versions(packages: tuple[str, ...] = TRACKED_PACKAGES) -> list[str]:
     """Return ``['# pkg: version', ...]`` header lines for *packages*."""
     return [f"# {p}: {pkg_version(p)}" for p in packages]
+
+
+def sha256_file(path: str | Path) -> str:
+    """Hex SHA-256 digest of a file, streamed in 1 MiB chunks."""
+    import hashlib  # noqa: PLC0415
+
+    h = hashlib.sha256()
+    with Path(path).open("rb") as f:
+        while chunk := f.read(1 << 20):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def save_checkpoint_provenance(
+    out_dir: Path, checkpoint: str, prefix: str
+) -> list[Path]:
+    """Record where a checkpoint came from next to the run that consumes it.
+
+    Writes ``{prefix}_checkpoint_sha256.txt`` (``sha256  file`` per safetensors
+    shard, matching ``launch_vllm.py``) and, when the checkpoint carries one,
+    copies its ``train_command.txt`` to ``{prefix}_train_command.txt``.
+    Returns the written paths.
+    """
+    import shutil  # noqa: PLC0415
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    dest = out_dir / f"{prefix}_checkpoint_sha256.txt"
+    written = [dest]
+    model_path = Path(checkpoint).expanduser()
+    if not model_path.is_dir():
+        atomic_write(dest, f"# model: {checkpoint} (not a local path)\n")
+        return written
+    shards = sorted(p for p in model_path.iterdir() if p.suffix == ".safetensors")
+    header = f"# checkpoint: {model_path.resolve()}\n"
+    if not shards:
+        atomic_write(dest, header + "# no .safetensors files\n")
+    else:
+        lines = [f"{sha256_file(p)}  {p.name}" for p in shards]
+        atomic_write(dest, header + "\n".join(lines) + "\n")
+    train_command = model_path / "train_command.txt"
+    if train_command.is_file():
+        copied = out_dir / f"{prefix}_train_command.txt"
+        shutil.copy2(train_command, copied)
+        written.append(copied)
+    return written

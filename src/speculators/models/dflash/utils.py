@@ -26,6 +26,7 @@ def select_anchors(
     loss_mask: torch.Tensor,  # shape: [1, total_seq_len]
     num_anchors: int,
     block_size: int,
+    priority: torch.Tensor | None = None,  # shape: [1, total_seq_len]
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Randomly select anchor positions from valid tokens in sequence.
 
@@ -33,6 +34,9 @@ def select_anchors(
         loss_mask: Binary mask indicating valid positions [1, total_seq_len]
         n: Number of anchors to select per batch item
         block_size: Block size (last block_size positions excluded)
+        priority: Optional per-position priority; when given, the valid
+            positions with the lowest priority are selected instead of a random
+            subset, making the selection deterministic.
 
     Returns:
         tuple: (anchors, anchor_valid)
@@ -53,6 +57,9 @@ def select_anchors(
     )  # shape: [num_non_zero]
 
     device = loss_mask.device
+    if priority is not None:
+        return _select_anchors_by_priority(valid_mask[0], priority[0], num_anchors)
+
     anchors = torch.zeros(num_anchors, dtype=torch.long, device=device)
     anchor_valid = torch.zeros(num_anchors, dtype=torch.bool, device=device)
 
@@ -105,3 +112,33 @@ def block_positions_and_loss_decay(
             dflash_loss_decay, gamma=gamma, sample_from_anchor=sample_from_anchor
         )
     return pos_idx, decay_fn
+
+
+# Sort key for invalid positions: above any priority in [0, 1).
+_INVALID_PRIORITY = 2.0
+
+
+def _select_anchors_by_priority(
+    valid: torch.Tensor,  # shape: [total_seq_len]
+    priority: torch.Tensor,  # shape: [total_seq_len]
+    num_anchors: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pick the ``num_anchors`` valid positions with the lowest priority."""
+    total_seq_len = valid.shape[0]
+    keyed = torch.where(
+        valid, priority.float(), torch.full_like(priority.float(), _INVALID_PRIORITY)
+    )
+    if num_anchors > total_seq_len:
+        keyed = torch.cat(
+            [keyed, keyed.new_full((num_anchors - total_seq_len,), _INVALID_PRIORITY)]
+        )
+    chosen = torch.argsort(keyed, stable=True)[:num_anchors]
+    chosen_valid = keyed[chosen] < _INVALID_PRIORITY
+    # Valid anchors first, in ascending position order (dense flex blocks).
+    positions = torch.where(
+        chosen_valid, chosen, torch.full_like(chosen, total_seq_len)
+    )
+    positions = torch.sort(positions).values
+    anchor_valid = positions < total_seq_len
+    anchors = torch.where(anchor_valid, positions, torch.zeros_like(positions))
+    return anchors, anchor_valid

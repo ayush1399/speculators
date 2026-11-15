@@ -27,6 +27,7 @@ from speculators.models.utils import (
     get_verifier_config,
     resolve_draft_intermediate_size,
 )
+from speculators.provenance import save_checkpoint_provenance
 from speculators.train.config import TrainConfig
 from speculators.train.dataloader import create_train_val_loaders
 from speculators.train.distributed import (
@@ -713,6 +714,33 @@ def build_trainer_config(
     )
 
 
+def _attach_dstill_teacher(
+    cfg: TrainConfig,
+    student: SpeculatorModel,
+    model_class: type[SpeculatorModel],
+    t2d: torch.Tensor | None,
+    d2t: torch.Tensor | None,
+) -> None:
+    """Load the frozen Stage-I teacher and hand it to the student (DStill)."""
+    teacher_path = cfg.dstill.dstill_teacher_path
+    config = model_class.config_class.from_pretrained(teacher_path)
+    config.transformer_layer_config._attn_implementation = cfg.draft.draft_attn_impl  # noqa: SLF001
+    teacher = model_class.from_pretrained(
+        teacher_path,
+        config=config,
+        t2d=t2d,
+        d2t=d2t,
+        verifier=cfg.verifier.verifier_name_or_path,
+    )
+    teacher.to(getattr(torch, cfg.data.hidden_states_dtype))
+    student.attach_dstill_teacher(teacher)  # type: ignore[operator]
+    logger.info("Attached frozen DStill teacher from '%s'", teacher_path)
+    if get_rank() == 0:
+        save_checkpoint_provenance(
+            Path(cfg.trainer.save_path), teacher_path, prefix="teacher"
+        )
+
+
 def main(cfg: TrainConfig):  # noqa: C901
     """Build the configured model, data loaders, and trainer, then run training."""
     # Phase-1 adapter: the model layer still consumes a flat vars(args)-shaped
@@ -785,6 +813,9 @@ def main(cfg: TrainConfig):  # noqa: C901
 
     draft_model = build_draft_model(args, model_class, t2d, d2t, draft_vocab_size)
 
+    if cfg.dstill.dstill_stage == "student":
+        _attach_dstill_teacher(cfg, draft_model, model_class, t2d, d2t)
+
     # Get target layer IDs from the model (resolved at model level)
     num_target_layers = len(draft_model.target_layer_ids)  # type: ignore[arg-type]
 
@@ -852,6 +883,9 @@ def main(cfg: TrainConfig):  # noqa: C901
         preprocess=preprocess,
         train_data_ratio=args.train_data_ratio,
         seed=args.seed,
+        include_sample_ids=(
+            cfg.dstill.dstill_stage != "none" and cfg.dstill.dstill_fixed_anchors
+        ),
     )
 
     # Get trainer kwargs from model class

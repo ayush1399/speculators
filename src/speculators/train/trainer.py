@@ -316,6 +316,11 @@ class Trainer:
     ):
         self.model = model
         self.config = config
+        # Models that schedule on training progress (e.g. DStill's root
+        # curriculum) opt in; read before DDP wrapping hides the attribute.
+        self._passes_training_progress = bool(
+            getattr(model, "accepts_training_progress", False)
+        )
         self.local_rank = get_local_rank()
         self.rank = get_rank()
         self.train_loader = train_loader
@@ -792,6 +797,9 @@ class Trainer:
                 for k, v in batch.items()
             }
 
+            call_kwargs = self._model_call_kwargs(self.config.train_call_kwargs)
+            if self._passes_training_progress:
+                call_kwargs["training_progress"] = self._training_progress()
             timer.mark("fetch")
             # DDP requires both forward and backward inside no_sync.
             with self._maybe_no_sync(is_boundary):
@@ -800,7 +808,7 @@ class Trainer:
                 ):
                     _draft_tokens, loss, metrics = self.model(
                         **gpu_batch,
-                        **self._model_call_kwargs(self.config.train_call_kwargs),
+                        **call_kwargs,
                     )
                 timer.mark("fwd")
                 # Scale loss down for numerical stability
@@ -882,6 +890,20 @@ class Trainer:
             )
 
         progress.close()
+
+    def _training_progress(self) -> torch.Tensor:
+        """Fraction of the optimizer-step horizon completed, as a 0-d tensor.
+
+        Uses the same horizon as the LR schedule (``max_steps``,
+        ``scheduler_total_steps`` or epochs x loader length), and continues
+        correctly on resume because ``global_step`` is restored.
+        """
+        total = getattr(self, "_progress_total", None)
+        if total is None:
+            _, total = _resolve_scheduler_steps(self.config, len(self.train_loader))
+            self._progress_total = total
+        progress = min(self.global_step / max(total, 1), 1.0)
+        return torch.tensor(progress, dtype=torch.float32, device=self.local_rank)
 
     def _maybe_val_sync(self, batch_index: int) -> None:
         if not self.is_distributed or _VAL_SYNC_INTERVAL <= 0:

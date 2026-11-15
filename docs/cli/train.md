@@ -211,6 +211,33 @@ LiLiCorr uses DFlash's backbone settings with five draft layers, block size 8, C
 
 - **`--lilicorr-w-pen`** (float, default: `0.25`) Weight of the distractor penalty.
 
+
+### DStill Arguments
+
+Two-stage DStill training for `--speculator-type dflash` (see [DStill](../user_guide/algorithms/dstill.md)). Requires offline hidden states (`--on-missing raise|warn|skip`).
+
+- **`--dstill-stage`** (str, default: `"none"`) `teacher` trains a partial-mask drafter from scratch (Stage I); `student` distils a teacher's K-pass refinement into one-pass drafting (Stage II). DStill uses its own training objectives: `--loss-fn` only sets the validation loss, and `--per-position-loss-weight` is not used.
+
+- **`--dstill-teacher-path`** (str) Stage-I teacher checkpoint, required for `--dstill-stage student`. The student initializes from it unless `--from-pretrained` is given.
+
+- **`--dstill-refine-steps`** (int, default: `8`) Teacher refinement passes K.
+
+- **`--dstill-kd-alpha`** (float, default: `0.2`) Stage II: weight of the top-k KD term against endpoint CE.
+
+- **`--dstill-kd-topk`** (int, default: `16`) Stage II: teacher tokens kept per position for KD; the remaining mass forms one tail bucket.
+
+- **`--dstill-p-root-start`**, **`--dstill-p-root-end`** (float, default: `0.5`, `0.85`) Stage II: root-state sampling probability at the start and end of the cosine curriculum.
+
+- **`--dstill-p-root-warmup`**, **`--dstill-p-root-cooldown`** (float, default: `0.1`, `0.3`) Stage II: fractions of training held at the start and end probabilities.
+
+- **`--dstill-mask-count-alpha`** (float, default: `0`) Stage I: exponent up-weighting heavily masked blocks; `0` disables.
+
+- **`--dstill-position-decay-gamma`** (float) Stage I: optional `exp(-(i-1)/gamma)` position weights. Default: uniform.
+
+- **`--dstill-quality-weight-first`**, **`--dstill-quality-weight-decay`** (float) Stage II: down-weight positions from the teacher's first disagreement with the reference onward. Default: off.
+
+- **`--dstill-fixed-anchors`** / **`--no-dstill-fixed-anchors`** (bool, default: on) Select anchors by a hash of `--seed`, sample, and position, so each sample keeps the same training blocks across epochs.
+
 ### DFlash2-Specific Arguments
 
 DFlash2 builds on DFlash, so all DFlash-specific arguments apply as well. It defaults to five draft layers, block size 8, and KL loss.
