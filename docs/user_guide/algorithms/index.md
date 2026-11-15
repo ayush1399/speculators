@@ -14,6 +14,10 @@ Extends Eagle-3 with parallel multi-token prediction across multiple depths, usi
 
 Predicts all draft tokens in a single forward pass using block-based prediction with Qwen3-style draft layers. Newer, with support improving rapidly.
 
+### [DStill](dstill.md)
+
+A two-stage training recipe for DFlash: train a drafter that refines blocks over several passes, then distil that refinement into one-pass drafting. Produces a standard DFlash checkpoint, so inference is unchanged.
+
 ## [DFlash2](dflash2.md)
 
 Adds local dynamic convolutions and a predecessor-conditioned candidate selector to DFlash while retaining one parallel draft-model forward pass. Experimental training support.

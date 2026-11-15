@@ -29,6 +29,10 @@ The sampling mode affects both training (which targets are used and which slots 
 
 **Training:** Use the `--sample-from-anchor` / `--no-sample-from-anchor` flags to override the algorithm-specific default.
 
+### DStill Training
+
+[DStill](dstill.md) is an optional two-stage recipe for training DFlash drafters with longer accepted prefixes at the same one-pass inference cost.
+
 ## Pretrained Models
 
 Pretrained DFlash speculator models are available on HuggingFace from the [RedHatAI speculator models collection](https://huggingface.co/collections/RedHatAI/speculator-models):

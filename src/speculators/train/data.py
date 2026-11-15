@@ -108,8 +108,10 @@ class SpeculatorsDataset(Dataset):
         hidden_states_dtype=torch.bfloat16,
         num_target_layers: int = 3,
         preprocess: Callable[[BatchType], BatchType] | None = None,
+        include_sample_ids: bool = False,
     ):
         self.max_len = max_len
+        self.include_sample_ids = include_sample_ids
         self.hidden_size = hidden_size
         self.num_target_layers = num_target_layers
         self.preprocess = preprocess
@@ -184,6 +186,12 @@ class SpeculatorsDataset(Dataset):
             "lengths": torch.tensor([seq_len], dtype=torch.long),
             "position_ids": torch.arange(seq_len, dtype=torch.long),
         }
+        if self.include_sample_ids:
+            # Per-position storage index, so a model can key per-sample state
+            # (e.g. DStill's fixed anchors) on it after packing.
+            sample["sample_ids"] = torch.full(
+                (seq_len,), record.storage_index, dtype=torch.long
+            )
 
         return self.preprocess(sample) if self.preprocess else sample
 
@@ -220,6 +228,8 @@ class SpeculatorsDataset(Dataset):
                 self.num_target_layers,
                 dtype=self.hidden_states_dtype,
             )
+            if self.include_sample_ids:
+                batch["sample_ids"] = torch.zeros(1, self.max_len, dtype=torch.long)
             locally_empty = True
 
         batch["error_records"] = len(unavailable)

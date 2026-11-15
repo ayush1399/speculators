@@ -113,6 +113,7 @@ def create_train_val_loaders(
     max_train_batches: int | None = None,
     seed: int = 0,
     max_transfer_workers: int = 1,
+    include_sample_ids: bool = False,
 ) -> tuple[DataLoader, DataLoader]:
     """Create training and validation DataLoaders.
 
@@ -171,6 +172,7 @@ def create_train_val_loaders(
         hidden_states_dtype=hidden_states_dtype,
         num_target_layers=num_target_layers,
         preprocess=preprocess,
+        include_sample_ids=include_sample_ids,
     )
     val_dataset = SpeculatorsDataset(
         records=val_records,
@@ -180,6 +182,7 @@ def create_train_val_loaders(
         hidden_states_dtype=hidden_states_dtype,
         num_target_layers=num_target_layers,
         preprocess=preprocess,
+        include_sample_ids=include_sample_ids,
     )
 
     train_loader = _setup_dataloader(

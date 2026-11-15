@@ -163,11 +163,18 @@ class BaseCheckpointer:
         return self.path / str(epoch) / "val_metrics.json"
 
     TRAIN_COMMAND_FILENAME = "train_command.txt"
+    # Provenance of an upstream checkpoint this run consumed (e.g. a DStill
+    # teacher), carried into every checkpoint next to train_command.txt.
+    UPSTREAM_PROVENANCE_FILENAMES = (
+        "teacher_checkpoint_sha256.txt",
+        "teacher_train_command.txt",
+    )
 
     def _copy_train_command(self, epoch: int | str) -> None:
-        src = self.path / self.TRAIN_COMMAND_FILENAME
-        if src.exists():
-            shutil.copy2(src, self.path / str(epoch) / self.TRAIN_COMMAND_FILENAME)
+        for name in (self.TRAIN_COMMAND_FILENAME, *self.UPSTREAM_PROVENANCE_FILENAMES):
+            src = self.path / name
+            if src.exists():
+                shutil.copy2(src, self.path / str(epoch) / name)
 
     @_rank0_only
     def save_val_metrics(self, epoch: int, val_metrics: dict[str, float]):

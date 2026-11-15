@@ -252,6 +252,11 @@ class Trainer:
     ):
         self.model = model
         self.config = config
+        # Models that schedule on training progress (e.g. DStill's root
+        # curriculum) opt in; read before DDP wrapping hides the attribute.
+        self._passes_training_progress = bool(
+            getattr(model, "accepts_training_progress", False)
+        )
         self.local_rank = get_local_rank()
         self.rank = get_rank()
         self.train_loader = train_loader
@@ -616,13 +621,17 @@ class Trainer:
                 for k, v in batch.items()
             }
 
+            call_kwargs = self.config.train_call_kwargs or {}
+            if self._passes_training_progress:
+                call_kwargs = {
+                    **call_kwargs,
+                    "training_progress": self._training_progress(),
+                }
             with torch.autocast(
                 self.device_type, dtype=self.config.hidden_states_dtype
             ):
                 timer.mark("fetch")
-                _draft_tokens, loss, metrics = self.model(
-                    **gpu_batch, **(self.config.train_call_kwargs or {})
-                )
+                _draft_tokens, loss, metrics = self.model(**gpu_batch, **call_kwargs)
 
             timer.mark("fwd")
             self._optimizers_zero_grad()
@@ -693,6 +702,20 @@ class Trainer:
                 # Avoid saving back to back ay the end of each epoch
             ):
                 self.maybe_save_checkpoint(epoch, local_step=local_step)
+
+    def _training_progress(self) -> torch.Tensor:
+        """Fraction of the optimizer-step horizon completed, as a 0-d tensor.
+
+        Uses the same horizon as the LR schedule (``max_steps``,
+        ``scheduler_total_steps`` or epochs x loader length), and continues
+        correctly on resume because ``global_step`` is restored.
+        """
+        total = getattr(self, "_progress_total", None)
+        if total is None:
+            _, total = _resolve_scheduler_steps(self.config, len(self.train_loader))
+            self._progress_total = total
+        progress = min(self.global_step / max(total, 1), 1.0)
+        return torch.tensor(progress, dtype=torch.float32, device=self.local_rank)
 
     def _maybe_val_sync(self, batch_index: int) -> None:
         if not self.is_distributed or _VAL_SYNC_INTERVAL <= 0:

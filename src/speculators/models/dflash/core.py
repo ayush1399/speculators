@@ -1,5 +1,5 @@
 import logging
-from typing import ClassVar
+from typing import TYPE_CHECKING, ClassVar
 
 import torch
 from torch import nn
@@ -27,6 +27,9 @@ from speculators.models.utils import (
     resolve_target_layer_ids,
     resolve_verifier_norm_class,
 )
+
+if TYPE_CHECKING:
+    from speculators.models.dflash.dstill import DStillOptions
 
 logger = logging.getLogger(__name__)
 
@@ -304,7 +307,18 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
             "per_position_loss_weight": per_position_loss_weight,
             "dpace_alpha": dpace_alpha,
         }
-        return dict(shared), dict(shared)
+        train_kwargs, val_kwargs = dict(shared), dict(shared)
+        dstill_options = _dstill_options_from_args(**kwargs)
+        if dstill_options is not None:
+            from dataclasses import replace  # noqa: PLC0415
+
+            train_kwargs["dstill"] = dstill_options
+            val_kwargs["dstill"] = replace(
+                dstill_options,
+                stage="eval",
+                eval_refine=dstill_options.stage == "teacher",
+            )
+        return train_kwargs, val_kwargs
 
     @property
     def mask_token_id(self) -> int:
@@ -349,11 +363,18 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
         )
 
     @torch.compiler.disable
-    def _build_attention_mask(self, loss_mask, max_anchors, document_ids, device):
+    def _build_attention_mask(
+        self,
+        loss_mask,
+        max_anchors,
+        document_ids,
+        device,
+        anchor_priority: torch.Tensor | None = None,
+    ):
         total_seq_len = loss_mask.shape[1]
 
         anchor_positions, anchor_valid = select_anchors(
-            loss_mask, max_anchors, self.block_size
+            loss_mask, max_anchors, self.block_size, priority=anchor_priority
         )
 
         full_attn_mask = None
@@ -378,6 +399,153 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
 
         return full_attn_mask, sliding_window_attn_mask, anchor_positions, anchor_valid
 
+    def prepare_context(
+        self,
+        hidden_states: torch.Tensor,  # [1, total_seq_len, num_hidden*hidden_size]
+        loss_mask: torch.Tensor,  # [1, total_seq_len]
+        document_ids: torch.Tensor,  # [1, total_seq_len]
+        position_ids: torch.Tensor | None,  # [1, total_seq_len]
+        num_anchors: int,
+        anchor_priority: torch.Tensor | None = None,  # [1, total_seq_len]
+    ) -> dict:
+        """Select anchors and build everything that depends only on them.
+
+        The returned context (masks, anchor positions, rotary embeddings) is
+        independent of the draft weights, so a frozen teacher with the same
+        architecture can reuse it.
+        """
+        device = hidden_states.device
+        total_seq_len = hidden_states.shape[1]
+        if position_ids is None:
+            position_ids = torch.arange(
+                total_seq_len, dtype=torch.long, device=device
+            ).unsqueeze(0)
+
+        full_attn_mask, sliding_window_attn_mask, anchor_positions, anchor_valid = (
+            self._build_attention_mask(
+                loss_mask, num_anchors, document_ids, device, anchor_priority
+            )
+        )
+
+        mask_position_ids = get_base_indices_for_anchored_blocks(
+            position_ids[0, anchor_positions], self.block_size
+        )
+        all_position_ids = torch.cat(
+            [position_ids, mask_position_ids.unsqueeze(0)], dim=1
+        )
+        # shape: [1, total_seq_len + num_anchors*block_size]
+
+        # the hidden_states shape doesn't match position_ids but doesn't need
+        # to, as hidden_states is only used to set dtype and device in rotary_emb
+        position_embeddings = self.rotary_emb(hidden_states, all_position_ids)
+
+        anchored_block_indices = get_base_indices_for_anchored_blocks(
+            anchor_positions, self.block_size
+        )  # shape: [num_anchors*block_size]
+
+        return {
+            "num_anchors": num_anchors,
+            "total_seq_len": total_seq_len,
+            "full_attn_mask": full_attn_mask,
+            "sliding_window_attn_mask": sliding_window_attn_mask,
+            "anchor_positions": anchor_positions,
+            "anchor_valid": anchor_valid,
+            "position_ids": all_position_ids,
+            "position_embeddings": position_embeddings,
+            "anchored_block_indices": anchored_block_indices,
+        }
+
+    def compute_fc(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """Project and normalize the concatenated target hidden states."""
+        return self.hidden_norm(self.fc(hidden_states))
+        # shape: [1, total_seq_len, hidden_size]
+
+    def anchor_block_token_ids(
+        self, input_ids: torch.Tensor, ctx: dict
+    ) -> torch.Tensor:
+        """Root block input: the anchor token followed by ``block_size - 1`` masks."""
+        mask_token_ids = torch.full(
+            (1, ctx["num_anchors"] * self.block_size),
+            self.mask_token_id,
+            dtype=torch.long,
+            device=input_ids.device,
+        )  # shape: [1, num_anchors*block_size]
+        mask_token_ids[:, :: self.block_size] = input_ids[:, ctx["anchor_positions"]]
+        return mask_token_ids
+
+    def draft_logits(
+        self,
+        fc_output: torch.Tensor,  # [1, total_seq_len, hidden_size]
+        block_token_ids: torch.Tensor,  # [1, num_anchors*block_size] verifier ids
+        ctx: dict,
+        **kwargs,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Run the draft layers on one block input; return ``(hidden, logits)``."""
+        noise_embedding = self.embed_tokens(block_token_ids)
+        # shape: [1, num_anchors*block_size, hidden_size]
+        for layer_idx, layer in enumerate(self.layers):
+            noise_embedding = layer(
+                hidden_states=noise_embedding,
+                target_hidden=fc_output,
+                attention_mask=ctx["sliding_window_attn_mask"]
+                if layer_idx in self.sliding_window_indices
+                else ctx["full_attn_mask"],
+                position_ids=ctx["position_ids"],
+                use_cache=False,
+                position_embeddings=ctx["position_embeddings"],
+                **kwargs,
+            )
+
+        hidden = self.norm(noise_embedding)
+        logits = self.lm_head(hidden)
+        # shape: [1, num_anchors*block_size, vocab_size]
+        return hidden, logits
+
+    @torch.no_grad()
+    def compute_targets(
+        self,
+        verifier_last_hidden_states: torch.Tensor,  # [1, total_seq_len, hidden_size]
+        ctx: dict,
+    ) -> torch.Tensor:
+        """Verifier logits aligned with every anchored-block slot."""
+        total_seq_len = ctx["total_seq_len"]
+        anchored_block_indices = ctx["anchored_block_indices"]
+        if anchored_block_indices.numel() < total_seq_len:
+            target_indices = (
+                anchored_block_indices
+                if self.config.sample_from_anchor
+                else (anchored_block_indices - 1) % total_seq_len
+            )
+            return self.verifier_lm_head(
+                self.verifier_norm(verifier_last_hidden_states[:, target_indices])
+            )
+        verifier_logits = self.verifier_lm_head(
+            self.verifier_norm(verifier_last_hidden_states)
+        )
+        if not self.config.sample_from_anchor:
+            verifier_logits = torch.roll(verifier_logits, 1, dims=1)
+        return verifier_logits[:, anchored_block_indices]
+        # shape: [1, num_anchors*block_size, draft_vocab_size]
+
+    def aligned_loss_mask(self, loss_mask: torch.Tensor, ctx: dict) -> torch.Tensor:
+        """Loss mask per block slot, zeroed on padded anchors and (unless
+        sampling from it) on the anchor slot."""
+        aligned_loss_mask = loss_mask.clone()[:, ctx["anchored_block_indices"]]
+        # shape: [1, num_anchors*block_size]
+
+        # zero out any padded anchor blocks
+        aligned_loss_mask = aligned_loss_mask * (
+            ctx["anchor_valid"]
+            .repeat_interleave(self.block_size)
+            .unsqueeze(0)
+            .to(aligned_loss_mask.dtype)
+        )  # shape: [1, num_anchors*block_size]
+
+        # For sample_from_anchor=False, mask slot 0 (anchor) since it's not trained
+        if not self.config.sample_from_anchor:
+            aligned_loss_mask[:, :: self.block_size] = 0
+        return aligned_loss_mask
+
     def _backbone_forward(
         self,
         hidden_states: torch.Tensor,  # [1, total_seq_len, num_hidden*hidden_size]
@@ -394,103 +562,93 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
         anchored_block_indices)``. DSpark reuses this and adds its Markov and
         confidence heads before computing its own loss.
         """
-        device = hidden_states.device
-        total_seq_len = hidden_states.shape[1]
         num_anchors = kwargs.pop("max_anchors", 512)
-
-        if position_ids is None:
-            position_ids = torch.arange(
-                total_seq_len, dtype=torch.long, device=device
-            ).unsqueeze(0)
-
-        full_attn_mask, sliding_window_attn_mask, anchor_positions, anchor_valid = (
-            self._build_attention_mask(loss_mask, num_anchors, document_ids, device)
+        ctx = self.prepare_context(
+            hidden_states, loss_mask, document_ids, position_ids, num_anchors
         )
-
-        mask_tokens_size = num_anchors * self.block_size
-
-        mask_token_ids = torch.full(
-            (1, mask_tokens_size),
-            self.mask_token_id,
-            dtype=torch.long,
-            device=device,
-        )  # shape: [1, num_anchors*block_size]
-        mask_token_ids[:, :: self.block_size] = input_ids[:, anchor_positions]
-        noise_embedding = self.embed_tokens(mask_token_ids)
-        # shape: [1, num_anchors*block_size, hidden_size]
-
-        fc_output = self.fc(hidden_states)
-        fc_output = self.hidden_norm(fc_output)
-        # shape: [1, total_seq_len, hidden_size]
-
-        mask_position_ids = get_base_indices_for_anchored_blocks(
-            position_ids[0, anchor_positions], self.block_size
+        fc_output = self.compute_fc(hidden_states)
+        targets = self.compute_targets(verifier_last_hidden_states, ctx)
+        hidden, logits = self.draft_logits(
+            fc_output, self.anchor_block_token_ids(input_ids, ctx), ctx, **kwargs
         )
-        position_ids = torch.cat([position_ids, mask_position_ids.unsqueeze(0)], dim=1)
-        # shape: [1, total_seq_len + num_anchors*block_size]
+        aligned_loss_mask = self.aligned_loss_mask(loss_mask, ctx)
+        return hidden, logits, targets, aligned_loss_mask, ctx["anchored_block_indices"]
 
-        # the hidden_states shape doesn't match position_ids but doesn't need
-        # to, as hidden_states is only used to set dtype and device in rotary_emb
-        position_embeddings = self.rotary_emb(hidden_states, position_ids)
-
-        anchored_block_indices = get_base_indices_for_anchored_blocks(
-            anchor_positions, self.block_size
-        )  # shape: [num_anchors*block_size]
-
-        with torch.no_grad():
-            if anchored_block_indices.numel() < total_seq_len:
-                target_indices = (
-                    anchored_block_indices
-                    if self.config.sample_from_anchor
-                    else (anchored_block_indices - 1) % total_seq_len
-                )
-                targets = self.verifier_lm_head(
-                    self.verifier_norm(verifier_last_hidden_states[:, target_indices])
-                )
-            else:
-                verifier_logits = self.verifier_lm_head(
-                    self.verifier_norm(verifier_last_hidden_states)
-                )
-                if not self.config.sample_from_anchor:
-                    verifier_logits = torch.roll(verifier_logits, 1, dims=1)
-                targets = verifier_logits[:, anchored_block_indices]
-            # shape: [1, num_anchors*block_size, draft_vocab_size]
-
-        for layer_idx, layer in enumerate(self.layers):
-            noise_embedding = layer(
-                hidden_states=noise_embedding,
-                target_hidden=fc_output,
-                attention_mask=sliding_window_attn_mask
-                if layer_idx in self.sliding_window_indices
-                else full_attn_mask,
-                position_ids=position_ids,
-                use_cache=False,
-                position_embeddings=position_embeddings,
+    def forward(
+        self,
+        hidden_states: torch.Tensor,  # shape: [1,total_seq_len,num_hidden*hidden_size]
+        input_ids: torch.Tensor,  # shape: [1, total_seq_len]
+        loss_mask: torch.Tensor,  # shape: [1, total_seq_len]
+        verifier_last_hidden_states: torch.Tensor,  # shape: [1, total_seq_len, hidden_size] # noqa: E501
+        document_ids: torch.Tensor,  # shape: [1, total_seq_len]
+        position_ids: torch.Tensor | None = None,  # shape: [1, total_seq_len]
+        loss_config: LossConfig | None = None,
+        gamma: float = 4.0,
+        max_anchors: int = 512,
+        per_position_loss_weight: str = "fixed-exp-decay",
+        dpace_alpha: float = 0.5,
+        dstill: "DStillOptions | None" = None,
+        sample_ids: torch.Tensor | None = None,
+        training_progress: torch.Tensor | None = None,
+        **kwargs,
+    ):
+        if dstill is None:
+            return self._forward_dflash(
+                hidden_states,
+                input_ids,
+                loss_mask,
+                verifier_last_hidden_states,
+                document_ids,
+                position_ids,
+                loss_config=loss_config,
+                gamma=gamma,
+                max_anchors=max_anchors,
+                per_position_loss_weight=per_position_loss_weight,
+                dpace_alpha=dpace_alpha,
                 **kwargs,
             )
+        from speculators.models.dflash.dstill import run_dstill  # noqa: PLC0415
 
-        hidden = self.norm(noise_embedding)
-        logits = self.lm_head(hidden)
-        # shape: [1, num_anchors*block_size, vocab_size]
+        return run_dstill(
+            self,
+            dstill,
+            hidden_states=hidden_states,
+            input_ids=input_ids,
+            loss_mask=loss_mask,
+            verifier_last_hidden_states=verifier_last_hidden_states,
+            document_ids=document_ids,
+            position_ids=position_ids,
+            max_anchors=max_anchors,
+            loss_config=loss_config,
+            gamma=gamma,
+            sample_ids=sample_ids,
+            training_progress=training_progress,
+            **kwargs,
+        )
 
-        aligned_loss_mask = loss_mask.clone()[:, anchored_block_indices]
-        # shape: [1, num_anchors*block_size]
+    def attach_dstill_teacher(self, teacher: "DFlashDraftModel") -> None:
+        """Hold a frozen DStill teacher for Stage-II distillation.
 
-        # zero out any padded anchor blocks
-        aligned_loss_mask = aligned_loss_mask * (
-            anchor_valid.repeat_interleave(self.block_size)
-            .unsqueeze(0)
-            .to(aligned_loss_mask.dtype)
-        )  # shape: [1, num_anchors*block_size]
-
-        # For sample_from_anchor=False, mask slot 0 (anchor) since it's not trained
-        if not self.config.sample_from_anchor:
-            aligned_loss_mask[:, :: self.block_size] = 0
-
-        return hidden, logits, targets, aligned_loss_mask, anchored_block_indices
+        The teacher is kept outside the module tree, so it is never saved,
+        sharded, wrapped by DDP, or handed to the optimizer. It must share the
+        student's architecture: the student reuses its anchors and attention
+        masks for the teacher rollout.
+        """
+        mismatches = _dstill_config_mismatches(self, teacher)
+        if mismatches:
+            raise ValueError(
+                "DStill teacher and student must share the drafter architecture; "
+                "mismatched: " + ", ".join(mismatches)
+            )
+        teacher.requires_grad_(False)
+        teacher.eval()
+        # The rollout never reads the verifier head or norm.
+        teacher.verifier_lm_head = None  # type: ignore[assignment]
+        self.__dict__["dstill_teacher"] = teacher
+        self.__dict__["accepts_training_progress"] = True
 
     @conditional_torch_compile
-    def forward(
+    def _forward_dflash(
         self,
         hidden_states: torch.Tensor,  # shape: [1,total_seq_len,num_hidden*hidden_size]
         input_ids: torch.Tensor,  # shape: [1, total_seq_len]
@@ -527,3 +685,66 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
             sample_from_anchor=self.config.sample_from_anchor,
         )
         return None, loss, metrics
+
+
+def _dstill_config_mismatches(
+    student: DFlashDraftModel, teacher: DFlashDraftModel
+) -> list[str]:
+    s_cfg, t_cfg = student.config, teacher.config
+    fields = [
+        "block_size",
+        "mask_token_id",
+        "aux_hidden_state_layer_ids",
+        "draft_vocab_size",
+        "sample_from_anchor",
+        "sliding_window_non_causal",
+    ]
+    mismatches = [f for f in fields if getattr(s_cfg, f) != getattr(t_cfg, f)]
+    s_tl, t_tl = s_cfg.transformer_layer_config, t_cfg.transformer_layer_config
+    for f in (
+        "hidden_size",
+        "num_hidden_layers",
+        "vocab_size",
+        "layer_types",
+        "sliding_window",
+        "is_causal",
+    ):
+        if getattr(s_tl, f, None) != getattr(t_tl, f, None):
+            mismatches.append(f"transformer_layer_config.{f}")
+    if type(student) is not type(teacher):
+        mismatches.append(f"model type ({type(teacher).__name__})")
+    if (student.t2d is None) != (teacher.t2d is None) or (
+        student.t2d is not None
+        and teacher.t2d is not None
+        and not torch.equal(student.t2d.cpu(), teacher.t2d.cpu())
+    ):
+        mismatches.append("t2d")
+    return mismatches
+
+
+def _dstill_options_from_args(**kwargs) -> "DStillOptions | None":
+    """Build DStill options from flattened training args (``None`` when off)."""
+    stage = kwargs.get("dstill_stage") or "none"
+    if stage == "none":
+        return None
+    if stage not in ("teacher", "student"):
+        raise ValueError(f"Unknown --dstill-stage: {stage!r}")
+    from speculators.models.dflash.dstill import DStillOptions  # noqa: PLC0415
+
+    return DStillOptions(
+        stage=stage,  # type: ignore[arg-type]  # validated above
+        refine_steps=kwargs.get("dstill_refine_steps", 8),
+        kd_alpha=kwargs.get("dstill_kd_alpha", 0.2),
+        kd_topk=kwargs.get("dstill_kd_topk", 16),
+        p_root_start=kwargs.get("dstill_p_root_start", 0.5),
+        p_root_end=kwargs.get("dstill_p_root_end", 0.85),
+        p_root_warmup=kwargs.get("dstill_p_root_warmup", 0.10),
+        p_root_cooldown=kwargs.get("dstill_p_root_cooldown", 0.30),
+        mask_count_alpha=kwargs.get("dstill_mask_count_alpha", 0.0),
+        position_decay_gamma=kwargs.get("dstill_position_decay_gamma"),
+        quality_weight_first=kwargs.get("dstill_quality_weight_first"),
+        quality_weight_decay=kwargs.get("dstill_quality_weight_decay"),
+        anchor_seed=kwargs.get("seed", 0)
+        if kwargs.get("dstill_fixed_anchors", True)
+        else None,
+    )
