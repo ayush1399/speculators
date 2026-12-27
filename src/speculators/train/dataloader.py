@@ -77,6 +77,8 @@ def _setup_dataloader(
     max_batches: int | None = None,
     seed: int = 0,
     pin_device: bool = True,
+    fixed_packs: bool = False,
+    shuffle_packs: bool = True,
 ) -> DataLoader:
     batch_sampler = MultipackDistributedBatchSamplerV2(
         batch_max_length=total_seq_len,
@@ -85,6 +87,8 @@ def _setup_dataloader(
         rank=get_dp_rank(),
         seed=seed,
         max_batches=max_batches,
+        fixed_packs=fixed_packs,
+        shuffle_packs=shuffle_packs,
     )
     use_workers = num_workers > 0
     return DataLoader(
@@ -126,7 +130,10 @@ def create_train_val_loaders(
     max_train_batches: int | None = None,
     seed: int = 0,
     max_transfer_workers: int = 1,
+    max_inflight_generations: int | None = None,
+    expected_capture_layers: int | None = None,
     include_sample_ids: bool = False,
+    validation_id_base: int | None = None,
 ) -> tuple[DataLoader, DataLoader]:
     """Create training and validation DataLoaders.
 
@@ -170,6 +177,12 @@ def create_train_val_loaders(
             generation_validation_retries=generation_validation_retries,
             max_consecutive_generation_failures=max_consecutive_generation_failures,
             max_transfer_workers=max_transfer_workers,
+            max_inflight_generations=max_inflight_generations,
+            expected_layer_shape=(
+                (expected_capture_layers, hidden_size)
+                if expected_capture_layers is not None
+                else None
+            ),
         )
     else:
         hidden_states_source = OfflineHiddenStatesSource(
@@ -189,6 +202,7 @@ def create_train_val_loaders(
     )
     val_dataset = SpeculatorsDataset(
         records=val_records,
+        sample_id_base=validation_id_base,
         max_len=total_seq_len,
         hidden_states=hidden_states_source,
         hidden_size=hidden_size,
@@ -208,6 +222,9 @@ def create_train_val_loaders(
         max_batches=max_train_batches,
         seed=seed,
         pin_device=pin_device,
+        # DStill chooses its top anchors across an entire pack. Keeping IDs
+        # alone is insufficient when the competing documents change.
+        fixed_packs=include_sample_ids,
     )
     val_loader = _setup_dataloader(
         val_dataset,
@@ -215,6 +232,8 @@ def create_train_val_loaders(
         num_workers=num_workers,
         prefetch_factor=prefetch_factor,
         pin_device=pin_device,
+        fixed_packs=include_sample_ids,
+        shuffle_packs=False,
     )
 
     return train_loader, val_loader

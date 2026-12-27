@@ -112,3 +112,38 @@ def test_max_batches_limits_prefetchable_batches():
 
     assert len(sampler) == 7
     assert len(list(sampler)) == 7
+
+
+@pytest.mark.parametrize("shuffle", [False, True])
+def test_fixed_packs_keep_all_rows_and_document_neighbors(shuffle):
+    # Three steps of 12 x 2 would normally drop the 5 trailing examples.
+    lengths = np.full(77, 4000)
+    shards = [
+        MultipackDistributedBatchSamplerV2(
+            MAX_LEN, lengths, 12, rank, fixed_packs=True, shuffle_packs=shuffle
+        )
+        for rank in range(12)
+    ]
+    first = None
+    for epoch in range(3):
+        packs: list[tuple[int, ...]] = []
+        for shard in shards:
+            shard.set_epoch(epoch)
+            assert len(shard) == 4
+            packs.extend(tuple(row) for row in shard)
+        assert all(0 < sum(lengths[list(pack)]) <= MAX_LEN for pack in packs)
+        assert sorted(i for pack in packs for i in pack) == list(range(len(lengths)))
+        if first is None:
+            first = packs
+        else:
+            assert sorted(packs) == sorted(first)
+            if not shuffle:
+                assert packs == first
+
+
+def test_fixed_packs_reject_infeasible_tail():
+    sampler = MultipackDistributedBatchSamplerV2(
+        MAX_LEN, [MAX_LEN] * 13, 12, 0, fixed_packs=True
+    )
+    with pytest.raises(ValueError, match="Cannot cover"):
+        list(sampler)

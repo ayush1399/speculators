@@ -85,6 +85,8 @@ torchrun --standalone --nproc_per_node=4 -m speculators.train \
 
 - **`--max-retries`** (int, default: `3`) Maximum number of retry attempts per vLLM request on failure.
 
+- **`--max-inflight-generations`** (positive integer) Limits simultaneous online requests per dataloader worker through transfer, validation and cleanup. Defaults to four in both DStill stages. Other algorithms use the entire packed batch unless a limit is supplied.
+
 - **`--total-seq-len`** (int, default: `8192`) Maximum total sequence length for training batches. Note: samples will be packed into batches with total combined sequence length `{total-seq-len}`.
 
 ### Vocabulary Mapping Arguments
@@ -214,7 +216,7 @@ LiLiCorr uses DFlash's backbone settings with five draft layers, block size 8, C
 
 ### DStill Arguments
 
-Two-stage DStill training for `--speculator-type dflash` (see [DStill](../user_guide/algorithms/dstill.md)). Requires offline hidden states (`--on-missing raise|warn|skip`).
+Two-stage DStill training for `--speculator-type dflash` (see [DStill](../user_guide/algorithms/dstill.md)). Both stages support online verifier extraction (`--on-missing generate`) or an offline cache (`--on-missing raise|warn|skip`).
 
 - **`--dstill-stage`** (str, default: `"none"`) `teacher` trains a partial-mask drafter from scratch (Stage I); `student` distils a teacher's K-pass refinement into one-pass drafting (Stage II). DStill uses its own training objectives: `--loss-fn` only sets the validation loss, and `--per-position-loss-weight` is not used.
 
@@ -237,6 +239,8 @@ Two-stage DStill training for `--speculator-type dflash` (see [DStill](../user_g
 - **`--dstill-quality-weight-first`**, **`--dstill-quality-weight-decay`** (float) Stage II: down-weight positions from the teacher's first disagreement with the reference onward. Default: off.
 
 - **`--dstill-fixed-anchors`** / **`--no-dstill-fixed-anchors`** (bool, default: on) Select anchors by a hash of `--seed`, sample, and position, so each sample keeps the same training blocks across epochs.
+
+- **`--dstill-validation-id-base`** (int, optional) Set the first validation sample ID to the original training row count to replay fixed anchors on an unchanged validation split.
 
 ### DFlash2-Specific Arguments
 

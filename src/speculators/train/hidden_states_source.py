@@ -117,10 +117,16 @@ class VllmHiddenStatesSource:
         generation_validation_retries: int = 2,
         max_consecutive_generation_failures: int = 20,
         max_transfer_workers: int = 4,
+        max_inflight_generations: int | None = None,
+        expected_layer_shape: tuple[int, int] | None = None,
     ):
         if max_transfer_workers <= 0:
             raise ValueError("max_transfer_workers must be > 0")
+        if max_inflight_generations is not None and max_inflight_generations <= 0:
+            raise ValueError("max_inflight_generations must be > 0")
 
+        self.max_inflight_generations = max_inflight_generations
+        self.expected_layer_shape = expected_layer_shape
         self.transfer = transfer
         self.vllm_endpoint = vllm_endpoint
         self.model = model
@@ -171,6 +177,16 @@ class VllmHiddenStatesSource:
             # Covers token/shape mismatches and non-finite values. The Mooncake
             # transfer performs manifest validation first.
             check_hidden_states(loaded_hs, record.input_ids.tolist())
+            layer_shape = loaded_hs["hidden_states"].shape[1:]
+            if (
+                self.expected_layer_shape is not None
+                and layer_shape != self.expected_layer_shape
+            ):
+                raise ValueError(
+                    f"Expected (layers, hidden size) {self.expected_layer_shape}, "
+                    f"got {tuple(layer_shape)}. Check --target-layer-ids and "
+                    "--include-last-layer on the extraction server."
+                )
 
             try:
                 self.transfer.delete(receipt.handle)
@@ -216,16 +232,16 @@ class VllmHiddenStatesSource:
         """Run one independent worker for each record in the batch."""
         if self.client is None or self._transfer_executor is None:
             raise RuntimeError("Hidden-state source was not set up")
-        tasks = [
-            asyncio.create_task(
-                self._worker(
-                    self.client,
-                    record,
-                    self._transfer_executor,
-                )
-            )
-            for record in records
-        ]
+        client, executor = self.client, self._transfer_executor
+        # Throttle the whole round trip. Limiting transfer threads alone allows
+        # generated files to accumulate while earlier transfers are still queued.
+        slots = asyncio.Semaphore(self.max_inflight_generations or len(records))
+
+        async def run(record: DatasetRecord) -> HiddenStateResult:
+            async with slots:
+                return await self._worker(client, record, executor)
+
+        tasks = [asyncio.create_task(run(record)) for record in records]
         try:
             results = await asyncio.gather(*tasks, return_exceptions=True)
         except asyncio.CancelledError:

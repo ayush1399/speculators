@@ -11,7 +11,7 @@ from speculators.provenance import save_checkpoint_provenance, sha256_file
 from speculators.train.checkpointer import SingleGPUCheckpointer
 from speculators.train.data import ArrowDataset, SpeculatorsDataset
 from speculators.train.hidden_states_source import OfflineHiddenStatesSource
-from speculators.train.trainer import Trainer, TrainerConfig
+from speculators.train.trainer import Trainer, TrainerConfig, _validation_diversity
 
 
 class _CachedTransfer:
@@ -119,3 +119,26 @@ def test_checkpoints_carry_teacher_provenance(tmp_path):
     SingleGPUCheckpointer(str(tmp_path))._copy_train_command(0)
     assert (tmp_path / "0" / "teacher_checkpoint_sha256.txt").is_file()
     assert (tmp_path / "0" / "teacher_train_command.txt").is_file()
+
+
+def test_anchor_id_base_preserves_storage_lookup(tmp_path):
+    dataset = _dataset(tmp_path, include_sample_ids=True)
+    dataset.sample_id_base = 5000
+    batch = dataset.__getitems__([1, 0])
+    assert batch["sample_ids"].tolist() == [[5001, 5001, 5000, 5000, 5000, 0, 0, 0]]
+
+
+def test_validation_diversity_counts_union_across_ranks(monkeypatch):
+
+    metrics = {
+        "root_token_histogram": torch.tensor([2.0, 1.0, 0.0]),
+        "loss_sum": torch.tensor(1.0),
+    }
+    monkeypatch.setattr(
+        torch.distributed, "all_reduce", lambda x: x.add_(torch.tensor([0.0, 2.0, 1.0]))
+    )
+    assert _validation_diversity(metrics, distributed=True) == {
+        "root_unique_tokens": 3,
+        "root_top_token_share": 0.5,
+    }
+    assert list(metrics) == ["loss_sum"]

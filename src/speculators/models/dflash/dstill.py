@@ -432,8 +432,8 @@ def teacher_objective(
 
     ones = torch.ones((), device=logits.device)
     metrics = {
-        "loss_sum": loss.detach().clone(),
-        "loss_total": ones,
+        "loss_sum": loss.detach() * num_nonempty,
+        "loss_total": num_nonempty,
         "masked_frac_sum": scored.sum().float(),
         "masked_frac_total": (num_blocks * (block_size - 1)) * ones,
     }
@@ -474,14 +474,14 @@ def student_objective(
     loss = (weights * per_pos).sum() / denom.clamp_min(1e-12)
 
     ones = torch.ones((), device=logits.device)
-    w_sum = denom.detach().clamp_min(1e-12)
+    w_sum = denom.detach()
     metrics = {
-        "loss_sum": loss.detach().clone(),
-        "loss_total": ones,
-        "ce_loss_sum": (weights * ce).sum().detach() / w_sum,
-        "ce_loss_total": ones.clone(),
-        "kd_loss_sum": (weights * kd).sum().detach() / w_sum,
-        "kd_loss_total": ones.clone(),
+        "loss_sum": loss.detach() * w_sum,
+        "loss_total": w_sum,
+        "ce_loss_sum": (weights * ce).sum().detach(),
+        "ce_loss_total": w_sum,
+        "kd_loss_sum": (weights * kd).sum().detach(),
+        "kd_loss_total": w_sum,
         "root_frac_sum": is_root.float().sum(),
         "root_frac_total": num_blocks * ones,
     }
@@ -512,6 +512,13 @@ def _block_view(values: torch.Tensor, ctx: dict, block_size: int) -> torch.Tenso
     return values[0, ctx["anchored_block_indices"]].view(-1, block_size)
 
 
+def _same_document(
+    document_ids: torch.Tensor, ctx: dict, block_size: int
+) -> torch.Tensor:
+    docs = _block_view(document_ids, ctx, block_size)
+    return docs == docs[:, :1]
+
+
 def _scored_slots(
     model: DFlashDraftModel,
     loss_mask: torch.Tensor,
@@ -522,8 +529,7 @@ def _scored_slots(
     anchor's document (packed sequences otherwise leak the next document)."""
     block_size = model.block_size
     aligned = model.aligned_loss_mask(loss_mask, ctx).view(-1, block_size).bool()
-    docs = _block_view(document_ids, ctx, block_size)
-    return aligned & (docs == docs[:, :1])
+    return aligned & _same_document(document_ids, ctx, block_size)
 
 
 @conditional_torch_compile
@@ -551,6 +557,8 @@ def _teacher_step(
     level = levels[torch.randint(levels.numel(), (max_anchors,), device=device)]
     reveal = torch.rand(max_anchors, block_size, device=device) < level[:, None]
     reveal[:, 0] = True  # the anchor is always visible
+    # Noncausal attention can read revealed slots even when their loss is masked.
+    reveal &= _same_document(document_ids, ctx, block_size)
     block = torch.where(
         reveal, reference, torch.full_like(reference, model.mask_token_id)
     )
@@ -684,6 +692,22 @@ def _eval_step(
             **kwargs,
         )
         target_ids = targets.argmax(dim=-1).view(-1, block_size)
+        refined = f"refine{opts.refine_steps}"
+        first = scored[:, 1]
+        metrics[f"{refined}_position_1_acc_sum"] = (
+            (traj.endpoint[:, 1] == target_ids[:, 1]) & first
+        ).sum()
+        metrics[f"{refined}_position_1_acc_total"] = first.sum()
+        # Aggregate over all scored slots before counting distinct predictions.
+        for name, ids in (
+            ("root", logits.argmax(-1)),
+            (refined, traj.endpoint),
+            ("verifier", target_ids),
+        ):
+            counts = logits.new_zeros(logits.shape[-1], dtype=torch.float32)
+            metrics[f"{name}_token_histogram"] = counts.scatter_add_(
+                0, ids.flatten().long(), scored.flatten().float()
+            )
         metrics.update(
             accepted_length_metrics(
                 traj.endpoint, target_ids, scored, f"refine{opts.refine_steps}_eal"

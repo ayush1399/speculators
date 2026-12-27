@@ -741,6 +741,25 @@ def _attach_dstill_teacher(
         )
 
 
+def _dstill_capture_layers(cfg: TrainConfig, target_ids: list[int]) -> int | None:
+    """Check the online extraction layout against the resolved DStill checkpoint."""
+    if cfg.dstill.dstill_stage == "none" or cfg.generation.on_missing != "generate":
+        return None
+    if (
+        cfg.draft.target_layer_ids is not None
+        and cfg.draft.target_layer_ids != target_ids
+    ):
+        raise ValueError("--target-layer-ids do not match the DStill checkpoint")
+    verifier = get_verifier_config(
+        cfg.verifier.verifier_name_or_path,
+        trust_remote_code=cfg.verifier.trust_remote_code,
+    )
+    # launch_vllm.py appends the verifier's final state unless it is already a
+    # draft feature. Without this check a missing final state silently turns
+    # the last auxiliary feature into the target for validation.
+    return len(target_ids) + int(verifier.num_hidden_layers not in target_ids)
+
+
 def main(cfg: TrainConfig):  # noqa: C901
     """Build the configured model, data loaders, and trainer, then run training."""
     # Phase-1 adapter: the model layer still consumes a flat vars(args)-shaped
@@ -880,9 +899,15 @@ def main(cfg: TrainConfig):  # noqa: C901
         num_workers=args.num_workers,
         prefetch_factor=args.prefetch_factor,
         max_transfer_workers=args.max_transfer_workers,
+        max_inflight_generations=cfg.generation.max_inflight_generations,
+        expected_capture_layers=_dstill_capture_layers(
+            cfg,
+            draft_model.target_layer_ids,  # type: ignore[arg-type]
+        ),
         preprocess=preprocess,
         train_data_ratio=args.train_data_ratio,
         seed=args.seed,
+        validation_id_base=cfg.dstill.dstill_validation_id_base,
         include_sample_ids=(
             cfg.dstill.dstill_stage != "none" and cfg.dstill.dstill_fixed_anchors
         ),
