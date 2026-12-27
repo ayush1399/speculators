@@ -12,11 +12,17 @@ A one-pass block-diffusion drafter predicts every masked position from the same 
 
 **Stage II: trajectory distillation.** Freeze the teacher. On every training block, it runs a K-pass greedy refinement: each pass commits the `ceil(remaining / passes left)` most confident masked positions. This records the final block (the *endpoint*), the pass at which each token was committed, and the teacher's distribution at that pass. The student starts from the teacher's weights and is trained in one pass to predict the endpoint. Its input is a state sampled from the trajectory: with probability `p_root` the anchor-only root used at inference, otherwise a partially committed intermediate state. `p_root` follows a cosine curriculum from 0.5 to 0.85. The loss on still-masked positions is `0.8 * CE(endpoint) + 0.2 * KL(teacher top-16 + tail || student)`.
 
-The teacher rollout runs online inside each training step instead of being collected offline. The teacher is frozen and commits greedily, so the rollout is deterministic and reproduces the paper's offline records up to floating-point tie-breaks. With `--dstill-fixed-anchors` (the default), each sample keeps the same training blocks across epochs. A block's endpoint therefore stays fixed while its input state is resampled, as in the paper.
+The frozen teacher runs greedy refinement inside each student step. With `--dstill-fixed-anchors` (the default), anchor priorities depend on the sample ID and token position. The sampler keeps documents together in fixed packs and shuffles whole training steps each epoch. Changes to the split, world size, seed or token budget can change which anchors fit under the cap. Check the selected blocks and their endpoints across epochs if you need reproducible trajectories.
 
 ## Training
 
-Both stages need **offline hidden states** (`--on-missing raise|warn|skip`). Both read one shared cache, so the teacher's trajectories match the context the student sees. A full pipeline is in [`examples/train/dstill_qwen3_8b_ultrachat_offline_5k.sh`](https://github.com/vllm-project/speculators/blob/main/examples/train/dstill_qwen3_8b_ultrachat_offline_5k.sh).
+After successful validation, each saved epoch has a `validation.json` with the global step and metrics. In Stage I, check how many distinct tokens the drafter predicts and what fraction of predictions go to its most frequent token. A rising share can flag collapse. Measure serving acceptance separately with the verifier.
+
+Both stages can generate verifier hidden states on demand (`--on-missing generate`, the default). Start a verifier on each node with `scripts/launch_vllm.py train`, using `--provenance-dir` for that node's launch artifacts. Pass the same verifier snapshot, `--target-layer-ids` and writable `--hidden-states-path` to the server and trainer. Keep `--include-last-layer` enabled on the server for validation. Allow one extra token beyond the longest example in the verifier context. The extractor requests one decode token per prefill.
+
+The online source validates and removes each generated transfer after loading it. Both training and validation regenerate states on each visit. The teacher and student share the same verifier features within a student step. `--max-inflight-generations` defaults to 4 per dataloader worker for DStill and covers requests through cleanup. Start with `--num-workers 1 --prefetch-factor 1` to limit memory and temporary file usage across ranks.
+
+For offline training, both stages can reuse a single cache (`--on-missing raise|warn|skip`). See [`examples/train/dstill_qwen3_8b_ultrachat_offline_5k.sh`](https://github.com/vllm-project/speculators/blob/main/examples/train/dstill_qwen3_8b_ultrachat_offline_5k.sh).
 
 ```bash
 # Stage I: partial-mask teacher, from scratch
@@ -80,6 +86,7 @@ Lowering `--max-anchors` in Stage II reduces its cost linearly.
 | `--dstill-position-decay-gamma`                                   | unset          | Stage I: optional `exp(-(i-1)/gamma)` position weights.                                                         |
 | `--dstill-quality-weight-first` / `--dstill-quality-weight-decay` | unset          | Stage II: down-weight positions after the teacher's first disagreement with the reference (e.g. `0.4` / `0.5`). |
 | `--dstill-fixed-anchors` / `--no-dstill-fixed-anchors`            | on             | Keep each sample's training blocks fixed across epochs.                                                         |
+| `--dstill-validation-id-base`                                     | unset          | Use the original training row count to preserve validation IDs when replaying the same validation rows.         |
 
 DStill requires `--speculator-type dflash` with the default `sample_from_anchor=False`.
 

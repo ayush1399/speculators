@@ -288,6 +288,13 @@ class GenerationArgs(_Group):
         description="Maximum retry attempts per vLLM request on failure. Only applies "
         "if --on-missing=generate.",
     )
+    max_inflight_generations: int | None = Field(
+        default=None,
+        gt=0,
+        description="Maximum simultaneous verifier requests per dataloader worker, "
+        "including transfer, validation and cleanup. Defaults to 4 for online "
+        "DStill and a full packed batch otherwise.",
+    )
     generation_validation_retries: int = Field(
         default=2,
         ge=0,
@@ -520,7 +527,7 @@ class DStillArgs(_Group):
         default="none",
         description="DStill stage: 'teacher' (Stage I, partial-mask training) or "
         "'student' (Stage II, trajectory distillation from --dstill-teacher-path). "
-        "Requires --speculator-type dflash and offline hidden states. DStill uses "
+        "Requires --speculator-type dflash. DStill uses "
         "its own training objectives: --loss-fn only sets the validation loss.",
     )
     dstill_teacher_path: str = Field(
@@ -590,6 +597,12 @@ class DStillArgs(_Group):
         lt=1.0,
         description="Stage II: per-position decay after the first disagreement; flat "
         "when unset.",
+    )
+    dstill_validation_id_base: int | None = Field(
+        default=None,
+        ge=0,
+        description="First validation sample ID for fixed anchors. Set to the "
+        "original training row count to replay an unchanged validation split.",
     )
     dstill_fixed_anchors: bool = Field(
         default=True,
@@ -940,7 +953,7 @@ class TrainConfig(BaseSettings):
 
     @model_validator(mode="after")
     def _validate_dstill(self) -> "TrainConfig":
-        """DStill runs on DFlash with a fixed anchor and offline hidden states."""
+        """DStill runs on DFlash with reference-token anchors."""
         stage = self.dstill.dstill_stage
         if stage == "none":
             return self
@@ -951,11 +964,11 @@ class TrainConfig(BaseSettings):
             )
         if self.dflash.sample_from_anchor:
             raise ValueError("--dstill-stage requires sample_from_anchor=False")
-        if self.generation.on_missing == "generate":
-            raise ValueError(
-                "--dstill-stage requires offline hidden states (one cache shared by "
-                "both stages); pass --on-missing raise|warn|skip."
-            )
+        if (
+            self.generation.on_missing == "generate"
+            and self.generation.max_inflight_generations is None
+        ):
+            self.generation.max_inflight_generations = 4
         if self.dstill.dstill_p_root_warmup + self.dstill.dstill_p_root_cooldown >= 1:
             raise ValueError(
                 "--dstill-p-root-warmup + --dstill-p-root-cooldown must be < 1"

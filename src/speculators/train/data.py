@@ -109,9 +109,11 @@ class SpeculatorsDataset(Dataset):
         num_target_layers: int = 3,
         preprocess: Callable[[BatchType], BatchType] | None = None,
         include_sample_ids: bool = False,
+        sample_id_base: int | None = None,
     ):
         self.max_len = max_len
         self.include_sample_ids = include_sample_ids
+        self.sample_id_base = sample_id_base
         self.hidden_size = hidden_size
         self.num_target_layers = num_target_layers
         self.preprocess = preprocess
@@ -187,11 +189,14 @@ class SpeculatorsDataset(Dataset):
             "position_ids": torch.arange(seq_len, dtype=torch.long),
         }
         if self.include_sample_ids:
-            # Per-position storage index, so a model can key per-sample state
-            # (e.g. DStill's fixed anchors) on it after packing.
-            sample["sample_ids"] = torch.full(
-                (seq_len,), record.storage_index, dtype=torch.long
+            # Keep validation anchors stable when the training split grows.
+            # Hidden state lookup always uses the actual storage index.
+            sample_id = (
+                record.storage_index
+                if self.sample_id_base is None
+                else self.sample_id_base + index
             )
+            sample["sample_ids"] = torch.full((seq_len,), sample_id, dtype=torch.long)
 
         return self.preprocess(sample) if self.preprocess else sample
 

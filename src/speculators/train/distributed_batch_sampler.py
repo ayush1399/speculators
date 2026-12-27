@@ -94,8 +94,37 @@ def _lpt_packed_batch(
     return local_batch
 
 
+def _complete_tail(lengths, batches, ends, rank, replicas):
+    """Give each rank one row in the last step without duplicating any row.
+
+    All ranks replay the same LPT tie-breaking. The first R assignments put
+    one row on each rank, so only later assignments are safe to move.
+    """
+    tail = list(range(ends[-1], len(lengths)))
+    for step in reversed(range(len(batches))):
+        start, stop = ends[step : step + 2]
+        count = min(stop - start - replicas, replicas - len(tail))
+        if count <= 0:
+            continue
+        moved = start + np.argsort(lengths[start:stop])[:count]
+        tail.extend(moved.tolist())
+        batches[step] = [i for i in batches[step] if i not in moved]
+        if len(tail) == replicas:
+            batches.append([tail[rank]])
+            return
+    raise ValueError(
+        "Cannot cover all fixed-anchor rows with nonempty batches on every rank. "
+        "Increase the token budget, adjust split sizes or use fewer ranks."
+    )
+
+
 def _assign_to_packed_batches(
-    lengths: np.ndarray, max_len: int, rank: int, replicas: int
+    lengths: np.ndarray,
+    max_len: int,
+    rank: int,
+    replicas: int,
+    *,
+    keep_tail: bool = False,
 ) -> list[NDArray]:
     """Distribute lengths to batches across all ranks, while respecting max_length.
     Uses a binary search + LPT algorithm.
@@ -105,6 +134,7 @@ def _assign_to_packed_batches(
         max_len (int): maximum allowed sum of lengths in batch
         rank (int): global rank to collect batches for
         replicas (int): world size to distribute batches to
+        keep_tail: rebalance the final partial step for fixed packs.
 
     Returns:
         tuple[list, int, int]:
@@ -114,6 +144,7 @@ def _assign_to_packed_batches(
             - total token capacity if each batch maxed out max_length
     """
 
+    ends = [0]
     lengths_so_far = 0
     ind = 0
     result: list = []
@@ -124,8 +155,8 @@ def _assign_to_packed_batches(
     # Add this rank's batch to `result` and repeat until end of dataset
     while True:
         if len(lengths) - ind < replicas:
-            # Not enough lengths left to pack into `num_replicas` batches
-            # Break and drop whatever lengths we have left
+            if keep_tail and ind < len(lengths):
+                _complete_tail(lengths, result, ends, rank, replicas)
             break
 
         # binary search in [1, 1 + upper bound for x)
@@ -158,6 +189,8 @@ def _assign_to_packed_batches(
 
         # append only result for this rank (already filtered in lpt_packed_batch)
         result.append(batch)
+        if keep_tail:
+            ends.append(ind)
 
     return result
 
@@ -172,6 +205,8 @@ class MultipackDistributedBatchSamplerV2(Sampler):
         truncate_long_samples: bool = True,
         seed: int = 0,
         max_batches: int | None = None,
+        fixed_packs: bool = False,
+        shuffle_packs: bool = True,
     ):
         """Efficient distributed packing sampler for linear attention style models
 
@@ -186,6 +221,8 @@ class MultipackDistributedBatchSamplerV2(Sampler):
             max_batches (int, optional): Limit batches exposed per epoch. Used by
                 bounded benchmarks to prevent workers from prefetching beyond the
                 measured run.
+            fixed_packs: keep documents grouped identically across epochs.
+            shuffle_packs: reorder fixed steps each epoch for training.
         """
         self.num_replicas = num_replicas
         self.rank = rank
@@ -193,6 +230,8 @@ class MultipackDistributedBatchSamplerV2(Sampler):
         self.epoch = 0
         self.batch_max_length = batch_max_length
         self.max_batches = max_batches
+        self.fixed_packs = fixed_packs
+        self.shuffle_packs = shuffle_packs
         self.lengths = np.array(lengths)
 
         self.valid_indices = np.nonzero(self.lengths <= self.batch_max_length)[0]
@@ -238,11 +277,17 @@ class MultipackDistributedBatchSamplerV2(Sampler):
         if self._cached_generated_batches[0] == epoch:
             return self._cached_generated_batches[1]
 
-        rng = np.random.default_rng(seed=self.seed + epoch)
+        rng = np.random.default_rng(
+            seed=self.seed if self.fixed_packs else self.seed + epoch
+        )
         indices = rng.permutation(self.valid_indices)
 
         batches = _assign_to_packed_batches(
-            self.lengths[indices], self.batch_max_length, self.rank, self.num_replicas
+            self.lengths[indices],
+            self.batch_max_length,
+            self.rank,
+            self.num_replicas,
+            keep_tail=self.fixed_packs,
         )
 
         # The indices in batches are relative to the shuffled self.lengths[indices]
@@ -251,6 +296,9 @@ class MultipackDistributedBatchSamplerV2(Sampler):
         batches = [indices[batch] for batch in batches]
         if self.max_batches is not None:
             batches = batches[: self.max_batches]
+
+        if self.fixed_packs and self.shuffle_packs and epoch:
+            np.random.default_rng(self.seed + epoch).shuffle(batches)
 
         # Cache result
         self._cached_generated_batches = (epoch, batches)

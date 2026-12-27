@@ -1,5 +1,6 @@
 import json
 import logging
+import math
 import time
 import warnings
 from collections.abc import Callable
@@ -54,6 +55,42 @@ def _all_reduce_metrics(metrics: dict[str, torch.Tensor]) -> dict[str, torch.Ten
     stacked = torch.stack([metrics[k].float().reshape(()) for k in keys])
     dist.all_reduce(stacked, op=dist.ReduceOp.SUM)
     return dict(zip(keys, stacked, strict=True))
+
+
+def _validation_diversity(
+    accumulated: dict[str, torch.Tensor], *, distributed: bool
+) -> dict[str, float]:
+    """Reduce whole-split token counts separately from scalar batch metrics."""
+    result = {}
+    for key in list(accumulated):
+        if not key.endswith("_token_histogram"):
+            continue
+        counts = accumulated.pop(key)
+        if distributed:
+            dist.all_reduce(counts)
+        name = key.removesuffix("_token_histogram")
+        result[f"{name}_unique_tokens"] = counts.count_nonzero().item()
+        result[f"{name}_top_token_share"] = (
+            counts.max() / counts.sum().clamp_min(1)
+        ).item()
+    return result
+
+
+def _dstill_global_loss(
+    loss: torch.Tensor, local_weight: torch.Tensor, *, distributed: bool
+) -> tuple[torch.Tensor, bool]:
+    """Scale local means for DDP's gradient averaging, including empty ranks."""
+    weight = local_weight.detach().float()
+    status = torch.stack((weight, (~torch.isfinite(loss.detach())).float()))
+    if distributed:
+        dist.all_reduce(status)
+    total, invalid = status.tolist()
+    if invalid or not math.isfinite(total):
+        raise FloatingPointError("Non-finite DStill loss or supervision weight")
+    if total == 0:
+        return loss, False
+    world = dist.get_world_size() if distributed else 1
+    return loss * (weight * (world / total)), True
 
 
 class _StepTimer:
@@ -533,6 +570,13 @@ class Trainer:
 
     def _prepare_resume_skip(self, epoch: int) -> int:
         """Prepare fast-skip state for mid-epoch resume and return skipped steps."""
+        if getattr(self, "_passes_training_progress", False) and not hasattr(
+            self, "_progress_total"
+        ):
+            # Resolve before slicing the sampler cache for mid-epoch resume.
+            _, self._progress_total = _resolve_scheduler_steps(
+                self.config, len(self.train_loader)
+            )
         skip_steps = 0
         if epoch == getattr(self, "current_epoch", epoch):
             skip_steps = getattr(self, "_resume_local_step", 0)
@@ -564,6 +608,23 @@ class Trainer:
                 f"{skip_steps} batches from the start of the epoch."
             )
         return skip_steps
+
+    def _step_kwargs(self) -> dict:
+        kwargs = self.config.train_call_kwargs or {}
+        if self._passes_training_progress:
+            return {**kwargs, "training_progress": self._training_progress()}
+        return kwargs
+
+    def _backward(self, loss: torch.Tensor, metrics: dict, call_kwargs: dict) -> bool:
+        update = True
+        if call_kwargs.get("dstill") is not None:
+            loss, update = _dstill_global_loss(
+                loss, metrics["loss_total"], distributed=self.is_distributed
+            )
+        self._optimizers_zero_grad()
+        # Complete DDP reduction even if no rank has supervised positions.
+        loss.backward()
+        return update
 
     def train_epoch(
         self,
@@ -607,7 +668,9 @@ class Trainer:
             timer.mark("queue")
             recovery.consume(
                 batch,
-                synchronize=_should_sync_recovery(
+                synchronize=(self.config.train_call_kwargs or {}).get("dstill")
+                is not None
+                or _should_sync_recovery(
                     local_step_rel,
                     remaining_steps,
                     will_stop=will_stop,
@@ -621,12 +684,7 @@ class Trainer:
                 for k, v in batch.items()
             }
 
-            call_kwargs = self.config.train_call_kwargs or {}
-            if self._passes_training_progress:
-                call_kwargs = {
-                    **call_kwargs,
-                    "training_progress": self._training_progress(),
-                }
+            call_kwargs = self._step_kwargs()
             with torch.autocast(
                 self.device_type, dtype=self.config.hidden_states_dtype
             ):
@@ -634,8 +692,8 @@ class Trainer:
                 _draft_tokens, loss, metrics = self.model(**gpu_batch, **call_kwargs)
 
             timer.mark("fwd")
-            self._optimizers_zero_grad()
-            loss.backward()
+            if not self._backward(loss, metrics, call_kwargs):
+                continue
             timer.mark("pre_clip")
             torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
 
@@ -741,7 +799,9 @@ class Trainer:
             self._maybe_val_sync(i)
             recovery.consume(
                 batch,
-                synchronize=_should_sync_recovery(i, num_batches - 1),
+                synchronize=(self.config.val_call_kwargs or {}).get("dstill")
+                is not None
+                or _should_sync_recovery(i, num_batches - 1),
             )
             gpu_batch = {
                 k: v.to(self.local_rank, non_blocking=True)
@@ -761,6 +821,7 @@ class Trainer:
                 acc = accumulated.get(k)
                 accumulated[k] = v.float() if acc is None else acc + v.float()
 
+        diversity = _validation_diversity(accumulated, distributed=self.is_distributed)
         val_metrics: dict[str, float] = {}
         if accumulated:
             if self.is_distributed:
@@ -770,6 +831,7 @@ class Trainer:
         world_size = dist.get_world_size() if self.is_distributed else 1
         val_metrics = {k: v / num_batches for k, v in val_metrics.items()}
         val_metrics = normalize_counted_metrics(val_metrics, world_size)
+        val_metrics.update(diversity)
         val_metrics = {f"{k}_epoch": v for k, v in val_metrics.items()}
 
         metric_logger.info(
@@ -809,6 +871,20 @@ class Trainer:
                         old.unlink()
                 link_name.symlink_to(target)
         root_logger.info(f"Checkpoint saved to {self.checkpointer.path / str(epoch)}")
+
+    def _record_dstill_validation(self, epoch: int, metrics: dict | None) -> None:
+        """An epoch checkpoint alone does not imply that validation finished."""
+        if not metrics or not all(math.isfinite(value) for value in metrics.values()):
+            raise FloatingPointError("Missing or non-finite DStill validation metrics")
+        if self.rank != 0:
+            return
+        directory = self.checkpointer.path / str(epoch)
+        if not (directory / "training_state.json").is_file():
+            return  # no checkpoint saved for this epoch
+        record = {"epoch": epoch, "global_step": self.global_step, "metrics": metrics}
+        tmp = directory / "validation.json.tmp"
+        tmp.write_text(json.dumps(record, allow_nan=False) + "\n")
+        tmp.replace(directory / "validation.json")
 
     def maybe_update_best(self, epoch: int, val_metrics: dict | None):
         if val_metrics is None or "loss_epoch" not in val_metrics:
@@ -866,6 +942,11 @@ class Trainer:
                 dist.barrier()
 
             self.maybe_update_best(epoch, val_metrics)
+            if (
+                self.val_loader is not None
+                and (self.config.val_call_kwargs or {}).get("dstill") is not None
+            ):
+                self._record_dstill_validation(epoch, val_metrics)
 
             if self.is_distributed:
                 dist.barrier()

@@ -8,6 +8,7 @@ import torch
 from pydantic import ValidationError
 from transformers.models.qwen3.modeling_qwen3 import Qwen3Config
 
+from speculators.losses import resolve_loss_config
 from speculators.models.dflash import DFlashSpeculatorConfig
 from speculators.models.dflash.core import DFlashDraftModel
 from speculators.models.dflash.dstill import (
@@ -31,6 +32,9 @@ from speculators.train.config import TrainConfig
 # conditional_torch_compile compiles whenever CUDA exists, and inductor cannot
 # lower flex/eager attention on every CPU platform, so run model steps on CUDA.
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+
+# Keep the default fused KL on CUDA and exercise the same loss on CPU without Triton.
+LOSS_CONFIG = None if DEVICE == "cuda" else resolve_loss_config("kl_div", "eager")
 
 BLOCK = 4
 VOCAB = 64
@@ -313,7 +317,7 @@ def _forward(model, batch, opts, **extra):
         **batch,
         max_anchors=6,
         dstill=opts,
-        loss_config=None,
+        loss_config=LOSS_CONFIG,
         **extra,
     )
 
@@ -327,6 +331,27 @@ def test_teacher_stage_trains_and_reports_metrics():
     assert model.fc.weight.grad is not None
     assert "full_acc_sum" in metrics
     assert "eal_sum" not in metrics  # meaningless with revealed holes
+
+
+@pytest.mark.parametrize("next_doc", [1, -1])
+def test_teacher_never_reveals_another_document_or_padding(monkeypatch, next_doc):
+    model = _tiny_model().train()
+    batch = _batch(two_docs=True)
+    batch["document_ids"][:, 16:] = next_doc
+    batch["loss_mask"].zero_()
+    batch["loss_mask"][:, 14:16] = 1
+    # Force every slot to be proposed for reveal at the document boundary.
+    monkeypatch.setattr(
+        "speculators.models.dflash.dstill.reveal_levels", lambda *_: [1.0]
+    )
+    blocks = []
+    model.embed_tokens.register_forward_pre_hook(
+        lambda _, args: blocks.append(args[0].view(-1, BLOCK))
+    )
+    _forward(model, batch, DStillOptions(stage="teacher"))
+    first = blocks[0][0]
+    assert torch.equal(first[:2], batch["input_ids"][0, 14:16])
+    assert (first[2:] == MASK_ID).all()
 
 
 def test_student_stage_keeps_teacher_frozen_and_out_of_the_module_tree():
@@ -374,6 +399,9 @@ def test_eval_stage_reports_one_pass_and_refined_accepted_length():
         metrics.keys()
     )
     assert metrics["refine2_eal_sum"] / metrics["refine2_eal_total"] >= 1.0
+    for name in ("root", "refine2", "verifier"):
+        assert metrics[f"{name}_token_histogram"].sum() == metrics["full_acc_total"]
+    assert metrics["refine2_position_1_acc_total"] == metrics["position_1_acc_total"]
 
 
 def test_one_pass_teacher_rollout_equals_root_prediction():
@@ -406,7 +434,7 @@ def test_default_forward_unchanged_by_refactor():
     batch.pop("sample_ids")
     torch.manual_seed(0)
     with torch.no_grad():
-        _, loss, metrics = model(**batch, max_anchors=6)
+        _, loss, metrics = model(**batch, max_anchors=6, loss_config=LOSS_CONFIG)
     assert torch.isfinite(loss)
     assert "eal_sum" in metrics
 
@@ -447,7 +475,6 @@ def test_config_student_defaults_init_to_teacher():
     ("kwargs", "match"),
     [
         ({"speculator_type": "dspark"}, "speculator-type dflash"),
-        ({"generation": {"on_missing": "generate"}}, "offline hidden states"),
         ({"dflash": {"sample_from_anchor": True}}, "sample_from_anchor"),
     ],
 )
