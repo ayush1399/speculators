@@ -22,6 +22,13 @@ Both stages can generate verifier hidden states on demand (`--on-missing generat
 
 The online source validates and removes each generated transfer after loading it. Both training and validation regenerate states on each visit. The teacher and student share the same verifier features within a student step. `--max-inflight-generations` defaults to 4 per dataloader worker for DStill and covers requests through cleanup. Start with `--num-workers 1 --prefetch-factor 1` to limit memory and temporary file usage across ranks.
 
+For Gemma 4 26B IT, run [the online example](../../../examples/train/dstill_gemma4_26b_online.sh) from the repository root with a local verifier snapshot and data prepared with the same tokenizer. The example uses GPUs 0 and 1 for vLLM and GPUs 2 and 3 for training. Set `VERIFIER_GPUS` and `TRAIN_GPUS` to change that split. It trains the teacher for five epochs, checks the final validation record, then trains the student for three epochs. Use a fresh output directory for each run.
+
+```bash
+MODEL=/path/to/gemma-4-26B-A4B-it DATA_PATH=/path/to/prepared-data \
+    OUTPUT_DIR=runs/gemma4-26b bash examples/train/dstill_gemma4_26b_online.sh
+```
+
 For offline training, both stages can reuse a single cache (`--on-missing raise|warn|skip`). See [`examples/train/dstill_qwen3_8b_ultrachat_offline_5k.sh`](https://github.com/vllm-project/speculators/blob/main/examples/train/dstill_qwen3_8b_ultrachat_offline_5k.sh).
 
 ```bash
