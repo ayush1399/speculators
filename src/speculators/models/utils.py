@@ -60,6 +60,8 @@ QWEN4_MODEL_TYPES = (
 _VERIFIER_PROPERTIES = {
     **dict.fromkeys(GEMMA_STYLE_FINAL_NORM_MODEL_TYPES, _GEMMA),
     **dict.fromkeys(QWEN4_MODEL_TYPES, _QWEN4),
+    # Inkling's last visit already emits the normalized LM-head input.
+    "inkling2_loop_text": VerifierProperties(final_norm="identity"),
 }
 
 

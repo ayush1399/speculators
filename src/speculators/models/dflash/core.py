@@ -644,7 +644,15 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
             )
 
         hidden = self.backbone.norm(noise_embedding)
-        logits = self.lm_head(hidden)
+        # Inkling reserves embedding rows beyond its tokenizer vocabulary.
+        # They can encode noise, but must never become a refinement endpoint.
+        size = getattr(
+            self.config.transformer_layer_config, "unpadded_vocab_size", None
+        )
+        if size and not self.use_draft_vocab:
+            logits = torch.nn.functional.linear(hidden, self.lm_head.weight[:size])
+        else:
+            logits = self.lm_head(hidden)
         # shape: [1, num_anchors*block_size, vocab_size]
         return hidden, logits
 
@@ -655,9 +663,17 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
         ctx: dict,
     ) -> torch.Tensor:
         """Verifier logits aligned with every anchored-block slot."""
-        return self._build_targets(
+        targets = self._build_targets(
             verifier_last_hidden_states, ctx["anchored_block_indices"]
         )
+        decoder = self.config.transformer_layer_config
+        size = getattr(decoder, "unpadded_vocab_size", None)
+        if size and not self.use_draft_vocab:
+            targets = targets[..., :size]
+        cap = getattr(decoder, "verifier_logit_softcap", None)
+        if cap:
+            targets = cap * torch.tanh(targets / cap)
+        return targets
 
     def aligned_loss_mask(self, loss_mask: torch.Tensor, ctx: dict) -> torch.Tensor:
         """Loss mask per block slot, zeroed on padded anchors and (unless
@@ -699,7 +715,18 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
         self.__dict__["dstill_teacher"] = teacher
         self.__dict__["accepts_training_progress"] = True
 
-    def forward(
+    def forward(self, *args, **kwargs):
+        # DFlash variants have different positional options. Forward them unchanged
+        # and keep the dynamic DStill rollout outside the compiled DFlash path.
+        dstill = kwargs.pop("dstill", None)
+        if dstill is None:
+            return self._forward_dflash(*args, **kwargs)
+        # DStill uses its own position weighting.
+        kwargs.pop("per_position_loss_weight", None)
+        kwargs.pop("dpace_alpha", None)
+        return self._forward_dstill(*args, dstill=dstill, **kwargs)
+
+    def _forward_dstill(
         self,
         hidden_states: torch.Tensor,  # shape: [1,total_seq_len,num_hidden*hidden_size]
         input_ids: torch.Tensor,  # shape: [1, total_seq_len]
@@ -710,28 +737,12 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
         loss_config: LossConfig | None = None,
         gamma: float = 4.0,
         max_anchors: int = 512,
-        per_position_loss_weight: str = "fixed-exp-decay",
-        dpace_alpha: float = 0.5,
-        dstill: "DStillOptions | None" = None,
+        *,
+        dstill: "DStillOptions",
         sample_ids: torch.Tensor | None = None,
         training_progress: torch.Tensor | None = None,
         **kwargs,
     ):
-        if dstill is None:
-            return self._forward_dflash(
-                hidden_states,
-                input_ids,
-                loss_mask,
-                verifier_last_hidden_states,
-                document_ids,
-                position_ids,
-                loss_config=loss_config,
-                gamma=gamma,
-                max_anchors=max_anchors,
-                per_position_loss_weight=per_position_loss_weight,
-                dpace_alpha=dpace_alpha,
-                **kwargs,
-            )
         from speculators.models.dflash.dstill import run_dstill  # noqa: PLC0415
 
         return run_dstill(

@@ -757,7 +757,10 @@ def _dstill_capture_layers(cfg: TrainConfig, target_ids: list[int]) -> int | Non
     # launch_vllm.py appends the verifier's final state unless it is already a
     # draft feature. Without this check a missing final state silently turns
     # the last auxiliary feature into the target for validation.
-    return len(target_ids) + int(verifier.num_hidden_layers not in target_ids)
+    capture_depth = (
+        getattr(verifier, "total_num_hidden_layers", None) or verifier.num_hidden_layers
+    )
+    return len(target_ids) + int(capture_depth not in target_ids)
 
 
 def main(cfg: TrainConfig):  # noqa: C901

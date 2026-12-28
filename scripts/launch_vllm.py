@@ -472,7 +472,7 @@ def _build_train_cmd(args, vllm_args):
     )
 
     if args.target_layer_ids:
-        target_layer_ids = args.target_layer_ids
+        target_layer_ids = list(args.target_layer_ids)
         if args.include_last_layer and capture_depth not in target_layer_ids:
             target_layer_ids.append(capture_depth)
         warnings.warn(

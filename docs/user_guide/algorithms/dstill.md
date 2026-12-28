@@ -29,6 +29,13 @@ MODEL=/path/to/gemma-4-26B-A4B-it DATA_PATH=/path/to/prepared-data \
     OUTPUT_DIR=runs/gemma4-26b bash examples/train/dstill_gemma4_26b_online.sh
 ```
 
+For [Inkling 2 Mini](../../../examples/train/dstill_inkling_2_mini_online.sh), use the same environment variables and a loop-aware vLLM build. Its 24 physical layers execute a total of 48 times because the middle 12 run three times. The recipe captures visits 5, 23 and 41 plus the final normalized output (48). Validation projects that already-normalized state directly through the output head, excludes padded vocabulary rows and applies Inkling's logit soft cap. The decoder follows the bundled draft's local/full/local attention pattern. DStill trains a fresh 16-token DFlash draft with mask ID 200058, the first spare embedding row in verifier revision `5703cc202c340ac1bfcaa761345d5fd4cfc1d21c`.
+
+```bash
+MODEL=/path/to/Inkling-2-Mini DATA_PATH=/path/to/prepared-data \
+    OUTPUT_DIR=runs/inkling-2-mini bash examples/train/dstill_inkling_2_mini_online.sh
+```
+
 For offline training, both stages can reuse a single cache (`--on-missing raise|warn|skip`). See [`examples/train/dstill_qwen3_8b_ultrachat_offline_5k.sh`](https://github.com/vllm-project/speculators/blob/main/examples/train/dstill_qwen3_8b_ultrachat_offline_5k.sh).
 
 ```bash

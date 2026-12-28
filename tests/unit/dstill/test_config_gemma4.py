@@ -81,6 +81,7 @@ def test_teacher_architecture(tmp_path, monkeypatch):
     assert size == 262144
     with torch.device("meta"):
         model = build_draft_model(args, DFlashDraftModel, t2d, d2t, size)
+    assert isinstance(model, DFlashDraftModel)
     assert model.config.transformer_layer_config.is_causal is False
     assert model.config.mask_token_id == 4
     assert model.block_size == 16
@@ -153,7 +154,8 @@ def test_rejects_missing_teacher_and_invalid_horizon():
 
 
 @pytest.mark.parametrize("validated", [False, True])
-def test_online_example_handoff(tmp_path, validated):
+@pytest.mark.parametrize("example", ["gemma4_26b", "inkling_2_mini"])
+def test_online_example_handoff(tmp_path, validated, example):
     root = RECIPE.parents[2]
     output = tmp_path / "run"
     # Replace the GPU commands with shell functions and parse the real argv.
@@ -172,7 +174,7 @@ def test_online_example_handoff(tmp_path, validated):
                     echo '{}' > "$OUTPUT_DIR/teacher/4/validation.json"
                 fi
             }
-            source examples/train/dstill_gemma4_26b_online.sh
+            source "examples/train/dstill_${EXAMPLE}_online.sh"
             """,
         ],
         cwd=root,
@@ -182,6 +184,7 @@ def test_online_example_handoff(tmp_path, validated):
             "DATA_PATH": str(tmp_path),
             "OUTPUT_DIR": str(output),
             "VALIDATED": "yes" if validated else "no",
+            "EXAMPLE": example,
         },
         capture_output=True,
         text=True,
@@ -197,5 +200,8 @@ def test_online_example_handoff(tmp_path, validated):
     split = args.index("--speculator-type", 1)
     teacher = TrainConfig.resolve(args[:split])
     student = TrainConfig.resolve(args[split:])
+    assert teacher.draft.target_layer_ids == student.draft.target_layer_ids
+    if example == "inkling_2_mini":
+        assert teacher.draft.target_layer_ids == [5, 23, 41, 48]
     assert teacher.trainer.epochs == 5
     assert student.dstill.dstill_teacher_path == str(output / "teacher/4")
